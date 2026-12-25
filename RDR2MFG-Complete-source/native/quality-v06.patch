@@ -1,0 +1,172 @@
+--- a/src/camera.cpp
++++ b/src/camera.cpp
+@@ -19,6 +19,15 @@
+ #include "log.h"
+ #include "scripthook.h"
+ 
++#include <atomic>
++// Source equivalent for the verified INI profile. Delay and Near alias the ASI's own
++// config storage in the binary build, Steps and Frames alias its existing counters.
++extern "C" {
++__declspec(dllexport) std::atomic<unsigned> MfgV6Delay{1}, MfgV6Margin{2};
++__declspec(dllexport) std::atomic<float> MfgV6Near{0.15f};
++__declspec(dllexport) std::atomic<bool> MfgV6Apply{false};
++__declspec(dllexport) std::atomic<unsigned> MfgV6Steps[4]{};
++}
+ namespace fg {
+ namespace {
+ 
+@@ -179,9 +188,15 @@
+     {
+         std::lock_guard<std::mutex> lock(g_mutex);
+         const unsigned newest = g_history[g_newest].tick;
+-        const unsigned lag = static_cast<unsigned>(Cfg().cameraDelay < 0 ? 0 : Cfg().cameraDelay > 3 ? 3 : Cfg().cameraDelay);
++        const unsigned delay = MfgV6Delay.load();
++        const unsigned lag = delay <= 3 ? delay : 0;
++        const bool changed = MfgV6Apply.exchange(false);
++        if (changed) {
++            reset = true;
++            if (cut) *cut = true;
++        }
+         unsigned wanted = g_previous.tick + 1;
+-        const bool inOrder = g_previous.tick != 0 && wanted <= newest && newest - wanted <= lag + 2;
++        const bool inOrder = !changed && g_previous.tick != 0 && newest - wanted <= lag + MfgV6Margin.load();
+         if (!inOrder) {
+             wanted = newest > lag ? newest - lag : newest;
+             if (g_previous.tick != 0) ++g_resyncs;
+@@ -214,9 +229,10 @@
+     if (hasPrevious) {
+         const unsigned step = current.tick - g_previous.tick;
+         ++g_tickStep[step > 3 ? 3 : step];
+-    }
+-
+-    const double nearPlane = Cfg().cameraNear, farPlane = Cfg().cameraFar;
++        ++MfgV6Steps[step > 3 ? 3 : step];
++    }
++
++    const double nearPlane = MfgV6Near.load(), farPlane = Cfg().cameraFar;
+     const Basis basis = BasisOf(current), previousBasis = BasisOf(previous);
+     const Projection projection = ProjectionOf(current, aspect, nearPlane, farPlane, depthInverted);
+     const Projection previousProjection = ProjectionOf(previous, aspect, nearPlane, farPlane, depthInverted);
+--- a/src/frames.cpp
++++ b/src/frames.cpp
+@@ -31,6 +31,16 @@
+ #include "hud.h"
+ #include "log.h"
+ 
++
++// Public data ABI. Only the menu writes Request. Restart is a one-shot flag.
++// Allowed is shared with the host's normal hotkey. Remaining fields are read-only for the UI.
++static_assert(sizeof(std::atomic<bool>) == 1 && sizeof(std::atomic<unsigned>) == 4);
++extern "C" {
++__declspec(dllexport) std::atomic<unsigned> MfgV6Request{2}, MfgV6Limit{0}, MfgV6Sample{0}, MfgV6Shown{0}, MfgV6Error{0};
++__declspec(dllexport) std::atomic<bool> MfgV6Allowed{true}, MfgV6Restart{false}, MfgV6Active{false};
++}
++
++extern "C" { __declspec(dllexport) std::atomic<unsigned> MfgV6Frames{0}; }
+ namespace fg {
+ namespace {
+ 
+@@ -47,7 +57,6 @@
+ 
+ // Present-thread state.
+ bool g_generating = false;      // what DLSS-G was last told
+-bool g_userWantsIt = true;      // toggled with the hot key
+ bool g_keyWasDown = false;
+ bool g_reflexConfigured = false;
+ unsigned g_framesWithInputs = 0, g_framesWithoutInputs = 0;
+@@ -55,10 +64,8 @@
+ unsigned g_holdOff = 0;         // presents left during which generation stays off after a quiesce
+ 
+ // Shared with the threads that ask for a quiesce.
+-std::atomic<bool> g_quiesceRequested{false};
+ std::atomic<unsigned> g_presentsWithoutGeneration{0};  // only ever grows
+ std::atomic<DWORD> g_presentThread{0};
+-std::atomic<bool> g_generatingNow{false};  // mirror of g_generating for other threads
+ constexpr unsigned kHoldOffPresents = 30;
+ 
+ // Generation stops on the first present that has no inputs: DLSS-G must not be asked to interpolate
+@@ -152,13 +159,14 @@
+ void SetGeneration(bool on) {
+     sl::DLSSGOptions options{};
+     options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+-    options.numFramesToGenerate = 1;  // 2x
++    const unsigned req = MfgV6Request.load();
++    options.numFramesToGenerate = on && req <= MfgV6Limit.load() ? req : 1u;
+     // Without this every off/on cycle frees and re-creates all DLSS-G resources (a long hitch).
+     options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+     const sl::Result result = slDLSSGSetOptions(kViewport, options);
+     Log("Frame generation %s (present %u), slDLSSGSetOptions result=%d", on ? "ON" : "OFF", g_presents, static_cast<int>(result));
+     if (result == sl::Result::eOk) g_generating = on;
+-    g_generatingNow.store(g_generating, std::memory_order_release);
++    MfgV6Active.store(g_generating, std::memory_order_release);
+     if (on && Cfg().debugLogging) HudStartProbe(3);
+ }
+ 
+@@ -268,8 +276,8 @@
+ void FramesQuiesce(const char* reason) {
+     if (!g_enabled.load(std::memory_order_acquire)) return;
+     const unsigned before = g_presentsWithoutGeneration.load(std::memory_order_acquire);
+-    g_quiesceRequested.store(true, std::memory_order_release);
+-    if (!g_generatingNow.load(std::memory_order_acquire)) {
++    MfgV6Restart.store(true, std::memory_order_release);
++    if (!MfgV6Active.load(std::memory_order_acquire)) {
+         LogDebug("Quiesce (%s): generation is already off", reason);
+         return;
+     }
+@@ -289,8 +297,9 @@
+     g_presenting = Frame{};
+     if (!g_enabled.load(std::memory_order_acquire)) return;
+     ++g_presents;
++    MfgV6Frames.store(g_presents, std::memory_order_relaxed);
+     g_presentThread.store(GetCurrentThreadId(), std::memory_order_release);
+-    if (g_quiesceRequested.exchange(false, std::memory_order_acq_rel)) g_holdOff = kHoldOffPresents;
++    if (MfgV6Restart.exchange(false, std::memory_order_acq_rel)) g_holdOff = kHoldOffPresents;
+     else if (g_holdOff) --g_holdOff;
+ 
+     bool queued = false;
+@@ -320,8 +329,8 @@
+     // Hot key: flips the user's wish; the gate below does the actual switching.
+     const bool keyDown = (GetAsyncKeyState(Cfg().toggleKey) & 0x8000) != 0 && GameWindowFocused();
+     if (keyDown && !g_keyWasDown) {
+-        g_userWantsIt = !g_userWantsIt;
+-        Log("Hot key: frame generation %s by the user", g_userWantsIt ? "allowed" : "disabled");
++        MfgV6Allowed = !MfgV6Allowed;
++        Log("Hot key: frame generation %s by the user", MfgV6Allowed ? "allowed" : "disabled");
+     }
+     g_keyWasDown = keyDown;
+     // Diagnostics: End writes the back-buffer activity of the next two frames to the log.
+@@ -339,7 +348,7 @@
+         g_framesWithInputs = 0;
+     }
+     // In the background the game may be minimised or lose exclusive full screen at any moment.
+-    const bool allowed = g_userWantsIt && g_holdOff == 0 && GameWindowFocused();
++    const bool allowed = MfgV6Allowed && g_holdOff == 0 && GameWindowFocused();
+     const bool shouldGenerate = allowed && g_framesWithInputs >= g_framesToSwitchOn;
+     const bool mustStop = !allowed || g_framesWithoutInputs > 0;
+     if (!g_generating && shouldGenerate) SetGeneration(true);
+@@ -357,16 +366,17 @@
+     if (!g_generating) g_presentsWithoutGeneration.fetch_add(1, std::memory_order_acq_rel);
+ 
+     // Periodic health line: how many frames reached the display per game frame.
+-    static unsigned lastReport = 0;
+-    const unsigned interval = Cfg().debugLogging ? 300 : 3000;
+-    if (g_presents - lastReport < interval) return;
+-    const unsigned gameFrames = g_presents - lastReport;
+-    lastReport = g_presents;
++    if ((g_presents & 63u) != 0) return;
+ 
+     sl::DLSSGState state{};
+     const sl::Result result = slDLSSGGetState(kViewport, state, nullptr);
+-    Log("DLSS-G: generating=%d status=0x%X %u frames shown per game frame (last present), %u game frames since last report, result=%d", g_generating,
+-        static_cast<unsigned>(state.status), state.numFramesActuallyPresented, gameFrames, static_cast<int>(result));
++    const unsigned combined = static_cast<unsigned>(result) | static_cast<unsigned>(state.status);
++    MfgV6Limit = combined == 0 ? state.numFramesToGenerateMax : 0u;
++    MfgV6Shown = state.numFramesActuallyPresented;
++    MfgV6Error = combined;
++    ++MfgV6Sample;
++    Log("DLSS-G v06: safeMaxGenerated=%u flagsOrError=0x%X shown=%u",
++        MfgV6Limit.load(), combined, state.numFramesActuallyPresented);
+ }
+ 
+ }  // namespace fg
