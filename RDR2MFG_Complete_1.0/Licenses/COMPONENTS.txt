@@ -1,0 +1,27 @@
+﻿RDR2 MFG Complete 1.0 — third-party notices
+
+RDR2FrameGen 1.0.0 (MIT, 163leon) — https://github.com/163leon/RDR2FrameGen
+Modified version v0.6. Source equivalents in Source/camera.cpp, frames.cpp and quality-v06.patch.
+MinHook and upstream notices are included here. The menu DLL and setup application are separate components.
+
+MFG Unlocker 1.8.1 (Michael Robles and contributors) — https://github.com/dashdogy/MFG-Unlocker
+RDR2Mfg03.asi is the local RDR2 variant with its Vulkan overlay route disabled. See the accompanying
+source patch. The original project's NOTICE.md covers components that are not under its MIT license.
+The upstream MIT license does not extend to separately licensed NVIDIA or Intel material.
+
+Community ScriptHookRDR2 .NET (legacy SHDNV1, unchanged binaries)
+https://github.com/slipzdev/ScriptHookRDR2DotNet
+Copyright (C) 2015 crosire and contributors. zlib license
+https://github.com/slipzdev/ScriptHookRDR2DotNet/blob/master/LICENSE
+Vector, Matrix and Quaternion types have separate upstream notices. See the upstream repository.
+Included INI uses ReloadKey=None for new installs. Existing script host settings are preserved.
+The original Script Hook RDR2 / ASI Loader by Alexander Blade is NOT redistributed here.
+Obtain it via https://www.dev-c.com/rdr2/scripthookrdr2/ and review its terms before use.
+
+NVIDIA Streamline 2.14.16 runtime components are used only as part of this application.
+https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16
+This software contains source code provided by NVIDIA Corporation.
+NVIDIA components remain subject to the supplied NVIDIA licenses, including their restrictions on
+use, copying, transfer, modification, warranties and liability. No rights beyond those terms are granted.
+This is an unofficial modification, not endorsed by NVIDIA, Rockstar Games or the upstream authors.
+No game assets, saves, account data, personal logs or system drivers are included.
